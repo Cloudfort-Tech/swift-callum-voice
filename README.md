@@ -111,7 +111,7 @@ Add the package to your `Package.swift` or use Xcode's **File > Add Packages**:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/your-org/CallumVoice.git", from: "1.0.0")
+    .package(url: "https://github.com/Cloudfort-Tech/swift-callum-voice", from: "0.0.3")
 ]
 ```
 
