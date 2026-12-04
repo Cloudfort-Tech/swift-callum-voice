@@ -51,6 +51,19 @@ public protocol VoiceEventListener: AnyObject {
     
     /// Connection state changed
     func onStateChanged(newState: VoiceClientState)
+
+    /// The v2 upgrade or the UDP data plane did not come up; audio keeps
+    /// flowing over the WebSocket control channel in the same framing.
+    func onTransportDegraded(reason: String)
+
+    /// The room's negotiated codec changed ("opus" or "pcm16").
+    func onCodecChanged(codec: String)
+
+    /// A fresh round-trip measurement, in microseconds.
+    func onLatencyMeasured(latencyMicros: Int64)
+
+    /// A remote peer reported a new position in the spatial field.
+    func onPeerMoved(peerId: String, x: Float, y: Float, z: Float)
 }
 
 /// Default implementations for optional methods
@@ -71,4 +84,8 @@ public extension VoiceEventListener {
     func onSpeakerDisabled() {}
     func onError(error: Error) {}
     func onStateChanged(newState: VoiceClientState) {}
+    func onTransportDegraded(reason: String) {}
+    func onCodecChanged(codec: String) {}
+    func onLatencyMeasured(latencyMicros: Int64) {}
+    func onPeerMoved(peerId: String, x: Float, y: Float, z: Float) {}
 }
