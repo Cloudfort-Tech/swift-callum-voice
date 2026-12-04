@@ -209,7 +209,7 @@ vectors, clamp, seq) never depend on the codec.
 ```
 (repo root = swift-callum-voice.git)
 ├── Package.swift                          # SPM manifest; product = CloudfortCallum
-├── CloudfortCallum.podspec                # CocoaPods spec, version 0.0.1
+├── CloudfortCallum.podspec                # CocoaPods spec, version 0.0.4
 ├── Sources/
 │   └── CloudfortCallum/
 │       ├── CallumClient.swift             # Published async/await facade (init(apiKey:), joinRoom, …)
@@ -283,12 +283,19 @@ dependencies: [
 
 …then link the `CloudfortCallum` product to your target.
 
+Release floor: ask for `from: "0.0.4"`. The tags below it predate the `CallumVoice` →
+`CloudfortCallum` rename, so `0.0.3` still hands you the old module name and
+`import CloudfortCallum` fails on it; `0.0.4` is the first release carrying protocol v2.
+
 Or add to your Xcode project:
 1. **File > Add Packages...**
 2. Enter the repository URL
 3. Select version and add to your target
 
 ### CocoaPods
+
+The podspec ships at `0.0.4`, so pin it explicitly (`:tag`/`:commit` if you track the
+branch) until the spec is published to a pod repo:
 
 ```ruby
 pod 'CloudfortCallum', '~> 0.0.1'
@@ -797,11 +804,11 @@ libopus واقعی فعال می‌شود و در غیر این صورت PCM د�
 می‌رود و رویداد degraded صادر می‌شود؛ پل AudioKit فقط AVFoundation است و
 ادعای تست‌شده با خود AudioKit نمی‌کنیم. این مخزن روی ماشین توسعه‌دهنده با
 Swift toolchain کامپایل نشده (ابزار Xcode در دسترس نبود)؛ قبل از انتشار
-tag 0.0.1 حتماً روی macOS/Xcode بیلد و تست بگیرید.
+tag 0.0.4 حتماً روی macOS/Xcode بیلد و تست بگیرید.
 
 (English: nothing here is compile-verified on the authoring machine — there
 is no Swift toolchain available. Build and run `Tests/CloudfortCallumTests`
-on macOS/Xcode before tagging `0.0.1` and pushing the podspec.)
+on macOS/Xcode before tagging `0.0.4` and pushing the podspec.)
 
 ### What is measured vs. what is a platform limit
 
