@@ -94,12 +94,19 @@ public final class CallumClient {
     ///
     /// - Parameters:
     ///   - apiKey: the `vc_live_...` key from the Cloudfort dashboard.
+    ///   - transportMode: the data-plane switch — `.auto` (default: bind UDP
+    ///     when the relay issues a `udp_token`, else keep WebSocket; today's
+    ///     behaviour), `.webSocket` (never open UDP), `.udp` (UDP required:
+    ///     no audio over WebSocket, loud report if the plane cannot come up).
+    ///     This is the "different object construction" form; `setTransportMode`
+    ///     flips the same switch without rebuilding the client.
     ///   - server: relay host, defaults to `callem.cloudfort.ir`.
     ///   - peerId: identity on the wire; defaults to a per-install id stored
     ///     in `UserDefaults` (stable across launches, one per device).
     ///   - configure: optional hook to adjust any other `VoiceConfig` field
     ///     (sample rate, spatial distances, gate thresholds, legacy mode...).
     public init(apiKey: String,
+                transportMode: CallumTransportMode = .auto,
                 server: String = CallumClient.defaultServer,
                 peerId: String? = nil,
                 operationTimeout: TimeInterval = CallumClient.defaultOperationTimeout,
@@ -111,6 +118,7 @@ public final class CallumClient {
         // relay can still flip this in `configure`.
         config.useTls = true
         config.useProtocolV2 = true
+        config.transportMode = transportMode
         configure?(&config)
 
         // Locals first: `self` is only usable after every stored property
@@ -265,6 +273,21 @@ public final class CallumClient {
 
     /// Toggle the transmit-side noise gate at runtime.
     public func setNoiseGateEnabled(_ enabled: Bool) { voice.setNoiseGateEnabled(enabled) }
+
+    /// The data-plane switch as a checkbox: flip UDP vs WebSocket without
+    /// rebuilding the client. Applies on the next join; a live session is not
+    /// torn down.
+    public func setTransportMode(_ mode: CallumTransportMode) { voice.setTransportMode(mode) }
+
+    /// The mode the next join will run under.
+    public var transportMode: CallumTransportMode { voice.getTransportMode() }
+
+    /// Pin the UDP endpoint (host "" / port 0 = relay-advertised values).
+    /// Required whenever the control plane is proxied: `callem.cloudfort.ir`
+    /// terminates HTTP(S) only, UDP answers on the raw IP `194.62.43.188:1111`.
+    public func setUdpEndpointOverride(host: String, port: Int) {
+        voice.setUdpEndpointOverride(host: host, port: port)
+    }
 
     /// Microphone RMS (0-1) as last seen by the noise gate.
     public var microphoneLevel: Double { voice.getMicrophoneLevel() }

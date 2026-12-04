@@ -8,7 +8,9 @@ import Network
 /// framing or TCP head-of-line blocking while still being billed and gated by
 /// the account's plan. Mirrors `UdpDataChannel` (Java) and
 /// `Callum.Voice.Transport.UdpDataChannel` (.NET).
-final class UdpDataChannel {
+/// final-free so `@testable` transport-mode tests can substitute the plane;
+/// production code never subclasses it.
+class UdpDataChannel {
     /// One datagram is a whole v2 frame, PCM fallback included. A receive length
     /// below the frame size hands back a truncated datagram, and the tail of a PCM
     /// frame is audio: it would play as noise instead of going missing.

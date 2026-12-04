@@ -171,6 +171,32 @@ public class VoiceClient {
         return channel?.hasUdp ?? false
     }
 
+    /// The transport mode currently configured for the next join.
+    public func getTransportMode() -> CallumTransportMode {
+        return config.transportMode
+    }
+
+    /// Flip the UDP-vs-WebSocket data plane at runtime. Applies on the next
+    /// join; a live session is left intact (its bound plane keeps carrying
+    /// audio until leave/disconnect). `auto` binds on a relay `udp_token`,
+    /// `webSocket` never opens a UDP socket, `udp` requires the plane and
+    /// reports a failed establishment loudly instead of degrading silently.
+    public func setTransportMode(_ mode: CallumTransportMode) {
+        config.transportMode = mode
+        channel?.setTransportMode(mode)
+    }
+
+    /// Pin the UDP endpoint independently of the advertised one (empty host /
+    /// zero port = advertised value). The hosted control plane is behind a
+    /// domain/reverse proxy (`callem.cloudfort.ir`) while UDP only answers on
+    /// a raw public IP (`194.62.43.188:1111`); an HTTP reverse proxy cannot
+    /// carry UDP, so the two must be settable apart. Applies to the next bind.
+    public func setUdpEndpointOverride(host: String, port: Int) {
+        config.udpHostOverride = host
+        config.udpPortOverride = port
+        channel?.setUdpEndpointOverride(host: host, port: port)
+    }
+
     /// The codec pinned for the current room ("opus" or "pcm16").
     public func getAudioCodec() -> String {
         return channel?.codecName ?? "pcm16"

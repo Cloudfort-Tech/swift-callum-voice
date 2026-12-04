@@ -60,7 +60,46 @@ try await client.joinRoom("game-lobby")
   `NWConnection` (`.udp`) and handshakes with token + room + codec. If UDP is
   refused or unavailable the same frames ride WebSocket binary messages.
   `getTransport()` reports which one carries audio; `isUsingUdp()` says if the
-  UDP plane is up.
+  UDP plane is up. Which of these the client *may* use is a first-class
+  switch — see [Transport selection](#transport-selection-udp--websocket).
+
+### Transport selection (UDP ⇄ WebSocket)
+
+`CallumTransportMode` is the canonical, cross-SDK switch for the audio data
+plane (same name and semantics in the Flutter, .NET/Unity, Java/Unreal and
+web SDKs). Three ways to flip it — all equivalent:
+
+```swift
+// 1. One variable on the config.
+var config = VoiceConfig(server: "callem.cloudfort.ir", apiKey: key, peerId: id)
+config.transportMode = .udp
+
+// 2. Different object construction.
+let client = CallumClient(apiKey: key)                  // .auto — today's behaviour
+let overUdp = CallumClient(apiKey: key, transportMode: .udp)
+let overWs  = CallumClient(apiKey: key, transportMode: .webSocket)
+
+// 3. A checkbox at runtime (applies on the next join, never tears down a live session).
+client.setTransportMode(.webSocket)
+client.setUdpEndpointOverride(host: "194.62.43.188", port: 1111)
+```
+
+| Mode | On a relay `udp_token` | Audio carrier if UDP cannot come up |
+| --- | --- | --- |
+| `.auto` (default) | bind UDP; silently keep WebSocket on failure | WebSocket, byte-identical v2 framing |
+| `.webSocket` | never opens a UDP socket | WebSocket, byte-identical v2 framing |
+| `.udp` | bind UDP, **required** | no audio over WebSocket; `onTransportDegraded` names the failure (once per session, then per the handshake report) |
+
+`VoiceConfig.enableUdp` remains the coarse legacy off-switch: `false` disables
+UDP in every mode; when `true`, `transportMode` is the authority.
+
+**Why the endpoint overrides exist (measured):** the hosted control plane is
+served behind a domain/reverse proxy (`callem.cloudfort.ir`) while UDP only
+answers on the raw public IP (`194.62.43.188:1111`) — an HTTP reverse proxy
+cannot carry UDP — so `udpHostOverride` ("" = advertised host) and
+`udpPortOverride` (0 = advertised port) pin the UDP endpoint independently of
+the advertised one. The v2 wire framing is byte-identical on either carrier;
+the three canonical hex vectors in `CallumProtocolTests` stay untouched.
 
 ### Noise gate
 
@@ -209,7 +248,7 @@ vectors, clamp, seq) never depend on the codec.
 ```
 (repo root = swift-callum-voice.git)
 ├── Package.swift                          # SPM manifest; product = CloudfortCallum
-├── CloudfortCallum.podspec                # CocoaPods spec, version 0.0.4
+├── CloudfortCallum.podspec                # CocoaPods spec, version 0.1.0
 ├── Sources/
 │   └── CloudfortCallum/
 │       ├── CallumClient.swift             # Published async/await facade (init(apiKey:), joinRoom, …)
@@ -283,9 +322,10 @@ dependencies: [
 
 …then link the `CloudfortCallum` product to your target.
 
-Release floor: ask for `from: "0.0.4"`. The tags below it predate the `CallumVoice` →
-`CloudfortCallum` rename, so `0.0.3` still hands you the old module name and
-`import CloudfortCallum` fails on it; `0.0.4` is the first release carrying protocol v2.
+Release floor: ask for `from: "0.1.0"`. The tags below it are a trap for different
+reasons — `0.0.3` predates the `CallumVoice` → `CloudfortCallum` rename, so
+`import CloudfortCallum` fails on it, and `0.0.4` carries protocol v2 but not the
+`CallumTransportMode` switch. `0.1.0` is the release the docs describe.
 
 Or add to your Xcode project:
 1. **File > Add Packages...**
@@ -294,7 +334,7 @@ Or add to your Xcode project:
 
 ### CocoaPods
 
-The podspec ships at `0.0.4`, so pin it explicitly (`:tag`/`:commit` if you track the
+The podspec ships at `0.1.0`, so pin it explicitly (`:tag`/`:commit` if you track the
 branch) until the spec is published to a pod repo:
 
 ```ruby
@@ -804,11 +844,32 @@ libopus واقعی فعال می‌شود و در غیر این صورت PCM د�
 می‌رود و رویداد degraded صادر می‌شود؛ پل AudioKit فقط AVFoundation است و
 ادعای تست‌شده با خود AudioKit نمی‌کنیم. این مخزن روی ماشین توسعه‌دهنده با
 Swift toolchain کامپایل نشده (ابزار Xcode در دسترس نبود)؛ قبل از انتشار
-tag 0.0.4 حتماً روی macOS/Xcode بیلد و تست بگیرید.
+tag 0.1.0 حتماً روی macOS/Xcode بیلد و تست بگیرید.
 
 (English: nothing here is compile-verified on the authoring machine — there
 is no Swift toolchain available. Build and run `Tests/CloudfortCallumTests`
-on macOS/Xcode before tagging `0.0.4` and pushing the podspec.)
+on macOS/Xcode before tagging `0.1.0` and pushing the podspec.)
+
+### انتخاب پروتکل انتقال (UDP یا WebSocket)
+
+`CallumTransportMode` کلید رسمی و یکسان در همه SDKهای Callum برای انتخاب
+محلِ عبور صداست: حالت `auto` (پیش‌فرض، همان رفتار همیشگی — در صورت دریافت
+`udp_token` از رله، UDP باز می‌شود و در غیر این صورت صدا روی همان WebSocket
+با قاب‌بندی بایت‌به‌بایت v2 می‌ماند)؛ حالت `webSocket` هرگز سوکت UDP باز
+نمی‌کند، حتی اگر توکن صادر شود؛ و حالت `udp` یعنی UDP الزامی است: فریم‌های
+صدا هرگز روی WebSocket فرستاده نمی‌شوند و ناتوانی در برقراری UDP به‌صورت
+صریح و بلند از طریق `onTransportDegraded` گزارش می‌شود، نه با تنزل بی‌صدا.
+این حالت را می‌توان با یک متغیر در `VoiceConfig`، با ساخت شیء متفاوت
+(`CallumClient(apiKey:transportMode:)`) یا هنگام اجرا با
+`setTransportMode(_:)` تغییر داد — آخرین حالت در ورود بعدی به اتاق اعمال
+می‌شود و نشست زنده را بی‌دلیل نمی‌شکند.
+
+دو پارامتر `udpHostOverride` و `udpPortOverride` برای این لازم هستند:
+کنترل‌پلین میزبان پشت دامنه/پراکسی معکوس (`callem.cloudfort.ir`) سرو می‌شود،
+در حالی که UDP فقط روی IP خام (`194.62.43.188:1111`) پاسخ می‌دهد و پراکسی
+HTTP قادر به انتقال UDP نیست؛ مقدار خالی/صفر یعنی همان مقدار اعلام‌شده توسط
+رله. تست‌های `TransportModeTests` با ابزار Swift در ماشین نویسنده اجرا نشده‌اند
+(بازبینی ایستا) و باید روی macOS/Xcode اجرا شوند.
 
 ### What is measured vs. what is a platform limit
 

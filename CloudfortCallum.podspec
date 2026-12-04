@@ -2,7 +2,7 @@ Pod::Spec.new do |s|
   # Name and coordinates match the published docs exactly:
   #   pod 'CloudfortCallum', '~> 0.0.1'
   s.name         = 'CloudfortCallum'
-  s.version      = '0.0.4'
+  s.version      = '0.1.0'
   s.summary      = 'Real-time voice chat SDK for Apple platforms (Callum protocol v2)'
   s.description  = <<-DESC
     Native Swift SDK for Callum voice chat: protocol v2 over an authenticated
@@ -17,7 +17,7 @@ Pod::Spec.new do |s|
   s.homepage     = 'https://cloudfort.ir'
   s.license      = { :type => 'MIT', :file => 'LICENSE' }
   s.author       = { 'Cloudfort' => 'info@cloudfort.ir' }
-  s.source       = { :git => 'https://github.com/Cloudfort-Tech/swift-callum-voice.git', :tag => '0.0.4' }
+  s.source       = { :git => 'https://github.com/Cloudfort-Tech/swift-callum-voice.git', :tag => '0.1.0' }
 
   s.ios.deployment_target = '13.0'
   s.osx.deployment_target = '11.0'

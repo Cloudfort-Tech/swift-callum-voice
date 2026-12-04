@@ -26,7 +26,20 @@ final class VoiceChannelV2 {
         func onCodecConfigured(_ roomCodec: String)
     }
 
-    private let config: VoiceConfig
+    private let configLock = NSLock()
+    /// Not a constant: `CallumClient.setTransportMode` / `setUdpEndpointOverride`
+    /// mutate the transport selection between joins. Guarded by `configLock`.
+    private var config: VoiceConfig
+
+    /// Test seam: replaces the UDP data channel construction so the transport
+    /// mode gate can be asserted without a live relay. Production never sets it.
+    var udpChannelFactory: () -> UdpDataChannel = { UdpDataChannel() }
+
+    /// The transport mode this session was joined under. Captured at
+    /// `setRoom`/`announce` so a mid-session flip applies on the next join
+    /// rather than tearing the live plane down underneath the audio path.
+    private var sessionMode: CallumTransportMode = .auto
+    private var udpRequiredReported = false
     private weak var control: Control?
     private weak var listener: Listener?
     private let udpQueue = DispatchQueue(label: "ir.cloudfort.callum.channel")
@@ -119,10 +132,47 @@ final class VoiceChannelV2 {
 
     // MARK: - Room negotiation
 
+    // MARK: - Transport selection (UDP vs WebSocket data plane)
+
+    /// Applies the transport mode on the next join (`setRoom`/`announce`
+    /// re-capture it). A live session is not torn down: its bound plane keeps
+    /// carrying audio until leave/disconnect, exactly like a renewed token.
+    func setTransportMode(_ mode: CallumTransportMode) {
+        configLock.lock()
+        config.transportMode = mode
+        configLock.unlock()
+    }
+
+    /// Pin the UDP endpoint independently of what the relay advertises.
+    /// Empty host / zero port mean "use the advertised value". Applies to the
+    /// next bind attempt.
+    func setUdpEndpointOverride(host: String, port: Int) {
+        configLock.lock()
+        config.udpHostOverride = host
+        config.udpPortOverride = port
+        configLock.unlock()
+    }
+
+    /// Locked snapshot of the transport-selection fields (the rest of
+    /// `config` is written only before `init` completes).
+    private func transportSnapshot() -> (mode: CallumTransportMode, hostOverride: String, portOverride: Int) {
+        configLock.lock()
+        defer { configLock.unlock() }
+        return (config.transportMode, config.udpHostOverride, config.udpPortOverride)
+    }
+
     func setRoom(_ roomId: String) {
         lock.lock()
         room = roomId
+        sessionMode = transportModeValue()
+        udpRequiredReported = false
         lock.unlock()
+    }
+
+    private func transportModeValue() -> CallumTransportMode {
+        configLock.lock()
+        defer { configLock.unlock() }
+        return config.transportMode
     }
 
     /// Pin the negotiated codec. The room's first joiner decides it, so a late
@@ -222,6 +272,9 @@ final class VoiceChannelV2 {
 
     /// Declares v2 intent so the relay pins the room codec and issues a UDP token.
     func announce() {
+        lock.lock()
+        sessionMode = transportModeValue()
+        lock.unlock()
         let json: [String: Any] = [
             "type": "hello",
             "proto": 2,
@@ -237,16 +290,29 @@ final class VoiceChannelV2 {
     }
 
     private func bindUdp() {
-        guard config.useProtocolV2 && config.enableUdp else { return }
+        lock.lock()
+        let mode = sessionMode
+        lock.unlock()
+        let transport = transportSnapshot()
+        // `webSocket` forbids the plane even when the relay issues a token;
+        // `auto` and `udp` bind on a token. `enableUdp == false` is the coarse
+        // off switch for both. The wire framing is unchanged either way.
+        guard config.useProtocolV2 && config.enableUdp && mode != .webSocket else { return }
 
         lock.lock()
         let token = udpToken
-        let host = udpHost
-        let port = udpPort
+        let advertisedHost = udpHost
+        let advertisedPort = udpPort
         let room = self.room
         let peer = config.peerId
         let wantsOpus = encoder != nil
         lock.unlock()
+
+        // The hosted control plane is served behind a domain/reverse proxy
+        // while UDP only answers on a raw public IP, so the endpoint can be
+        // pinned independently of what the relay advertises.
+        let host = transport.hostOverride.isEmpty ? advertisedHost : transport.hostOverride
+        let port = transport.portOverride != 0 ? transport.portOverride : advertisedPort
 
         guard !token.isEmpty, !host.isEmpty, port != 0,
               !room.isEmpty, !peer.isEmpty else { return }
@@ -259,7 +325,7 @@ final class VoiceChannelV2 {
         udpBinding = true
         lock.unlock()
 
-        let channel = UdpDataChannel()
+        let channel = udpChannelFactory()
         channel.onAudio = { [weak self] peerId, seq, frame in
             self?.handleAudioPayload(peerId: peerId, seq: seq, frame: frame)
         }
@@ -302,6 +368,12 @@ final class VoiceChannelV2 {
                 self.lock.unlock()
             } else {
                 channel.close()
+                // In `udp` mode the frame never rides the WebSocket, so the
+                // failure has to be named, not smoothed over. `auto` keeps the
+                // historic silent-keep-WS behaviour (framing identical).
+                if mode == .udp {
+                    self.listener?.onDegraded("udp transport required: handshake to \(host):\(port) failed; audio is not falling back to the WebSocket carrier")
+                }
             }
         }
     }
@@ -457,11 +529,29 @@ final class VoiceChannelV2 {
         sendSeq = sendSeq &+ 1
         let seq = sendSeq
         let room = self.room
+        let mode = sessionMode
         let channel = udp
         lock.unlock()
 
-        if let channel = channel, channel.isBound {
+        if let channel = channel, channel.isBound, mode != .webSocket {
             channel.sendAudio(seq: seq, frame: frame)
+            return
+        }
+        if mode == .udp {
+            // Required means required: dropping the frame and saying so once
+            // beats quietly moving audio onto the control socket, and returns
+            // through sendCaptured's true path so the legacy v1 PCM fallback
+            // never engages either.
+            var report = false
+            lock.lock()
+            if !udpRequiredReported {
+                udpRequiredReported = true
+                report = true
+            }
+            lock.unlock()
+            if report {
+                listener?.onDegraded("udp transport required: audio frame dropped instead of riding the WebSocket carrier")
+            }
             return
         }
         control?.sendBinary(CallumProtocol.encodeAudio(roomId: room, peerId: config.peerId,

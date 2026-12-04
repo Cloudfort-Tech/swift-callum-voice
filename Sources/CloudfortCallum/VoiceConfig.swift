@@ -2,6 +2,27 @@
 
 import Foundation
 
+/// Which data-plane transport the SDK is allowed (or required) to use for
+/// audio. The control connection is always WebSocket; this decides whether
+/// the authenticated UDP plane carries the v2 audio frames.
+///
+/// - `auto`: bind UDP when the relay issues a `udp_token`, otherwise silently
+///   keep the WebSocket data plane — today's default behaviour, byte-identical
+///   v2 framing on either carrier.
+/// - `webSocket`: never open a UDP socket even when a token is issued; audio
+///   rides the WebSocket with the exact same v2 framing.
+/// - `udp`: the UDP plane is **required**: audio frames are not carried over
+///   the WebSocket, and failing to establish UDP is reported loudly
+///   (`onTransportDegraded`) instead of silently degrading.
+///
+/// Canonical name shared with the .NET/Unity, Java/Unreal, React-Native/web
+/// and Flutter SDKs (`CallumTransportMode`).
+public enum CallumTransportMode: String {
+    case auto
+    case webSocket
+    case udp
+}
+
 /// Configuration for connecting to the voice chat service
 public struct VoiceConfig {
     /// Server address (e.g. "callem.cloudfort.ir"). Do NOT include scheme or port.
@@ -41,7 +62,24 @@ public struct VoiceConfig {
     public var useProtocolV2: Bool
 
     /// Prefer the authenticated UDP data plane over the control socket (default true).
+    /// Coarse legacy switch: false disables UDP in every `transportMode`; when true,
+    /// `transportMode` is the authority on whether the plane is optional, forbidden
+    /// or required.
     public var enableUdp: Bool
+
+    /// The first-class TCP-vs-UDP switch (default `.auto`, which is the historic
+    /// behaviour). Applies on the next join; flipping it mid-session never
+    /// tears down a live session by itself.
+    public var transportMode: CallumTransportMode
+
+    /// Pin the UDP endpoint host ("" = use the host the relay advertises).
+    /// Needed because the hosted control plane sits behind a domain/reverse
+    /// proxy (`callem.cloudfort.ir`) while UDP only answers on the raw public
+    /// IP (`194.62.43.188:1111`) — an HTTP reverse proxy cannot carry UDP.
+    public var udpHostOverride: String
+
+    /// Pin the UDP endpoint port (0 = use the port the relay advertises).
+    public var udpPortOverride: Int
 
     /// Transmit Opus when the room pins it; false keeps PCM inside v2 framing.
     /// When libopus is not linked into the build the SDK sends PCM inside v2
@@ -106,6 +144,9 @@ public struct VoiceConfig {
         autoGainControl: Bool = true,
         useProtocolV2: Bool = true,
         enableUdp: Bool = true,
+        transportMode: CallumTransportMode = .auto,
+        udpHostOverride: String = "",
+        udpPortOverride: Int = 0,
         useOpus: Bool = true,
         opusFrameMilliseconds: Int = 20,
         opusBitrate: Int = 24000,
@@ -135,6 +176,9 @@ public struct VoiceConfig {
         self.autoGainControl = autoGainControl
         self.useProtocolV2 = useProtocolV2
         self.enableUdp = enableUdp
+        self.transportMode = transportMode
+        self.udpHostOverride = udpHostOverride
+        self.udpPortOverride = udpPortOverride
         self.useOpus = useOpus
         self.opusFrameMilliseconds = opusFrameMilliseconds
         self.opusBitrate = opusBitrate
