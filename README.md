@@ -730,7 +730,7 @@ just don't use these hooks.
 | `server` | `String` | — | Server address |
 | `apiKey` | `String` | — | API key |
 | `peerId` | `String` | — | Unique peer identifier |
-| `useTls` | `Bool?` | `nil` | Use WSS |
+| `useTls` | `Bool?` | `nil` | `nil` = WSS, except for `localhost`, `*.local` and bare IP addresses. Set `false` for a plain relay behind a domain name |
 | `sampleRate` | `Int` | `48000` | Sample rate (Hz) |
 | `autoReconnect` | `Bool` | `true` | Auto reconnect |
 | `maxReconnectAttempts` | `Int` | `5` | Max reconnect attempts |

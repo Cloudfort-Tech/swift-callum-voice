@@ -54,7 +54,10 @@ final class VoiceChannelV2 {
     private var decoders: [String: OpusCodec.Decoder] = [:]
     private var encoder: OpusCodec.Encoder?
     private var udp: UdpDataChannel?
-    private var udpBinding = false
+    /// Counts data-plane attempts. A handshake that finishes after its room was left
+    /// carries an old number and is closed instead of becoming the current plane.
+    private var udpEpoch = 1
+    private var bindingEpoch = 0
     private var sendSeq: UInt32 = 0
     private var room = ""
     private var roomCodecValue = CallumProtocol.codecOpus
@@ -92,9 +95,16 @@ final class VoiceChannelV2 {
 
     /// Announces v2 support on the handshake URL.
     func queryParams() -> String {
-        let codec = config.useOpus ? CallumProtocol.codecOpus : CallumProtocol.codecPcm16
+        let codec = wantedCodecName
         let spatial = config.enableSpatialAudio ? 1 : 0
         return "&proto=2&codec=\(codec)&frame_ms=\(config.opusFrameMilliseconds)&spatial=\(spatial)"
+    }
+
+    /// The codec to ask a room for. The first joiner pins it for everyone, so a build
+    /// without libopus must not pin one that it can neither send nor play.
+    var wantedCodecName: String {
+        return config.useOpus && OpusCodec.isEncodeSupported() && OpusCodec.isDecodeSupported()
+            ? CallumProtocol.codecOpus : CallumProtocol.codecPcm16
     }
 
     var isActive: Bool {
@@ -162,6 +172,10 @@ final class VoiceChannelV2 {
     }
 
     func setRoom(_ roomId: String) {
+        lock.lock()
+        let changed = room != roomId
+        lock.unlock()
+        if changed { closeUdp() } // that data plane was authenticated for the old room
         lock.lock()
         room = roomId
         sessionMode = transportModeValue()
@@ -278,7 +292,7 @@ final class VoiceChannelV2 {
         let json: [String: Any] = [
             "type": "hello",
             "proto": 2,
-            "codec": codecName,
+            "codec": wantedCodecName,
             "frame_ms": config.opusFrameMilliseconds,
             "spatial": config.enableSpatialAudio,
             "bitrate_bps": config.opusBitrate,
@@ -287,6 +301,10 @@ final class VoiceChannelV2 {
         guard let data = try? JSONSerialization.data(withJSONObject: json, options: []),
               let string = String(data: data, encoding: .utf8) else { return }
         control?.sendText(string)
+
+        // The token usually arrives while the client is still in the lobby, so the join
+        // is what brings the data plane up.
+        bindUdp()
     }
 
     private func bindUdp() {
@@ -321,8 +339,9 @@ final class VoiceChannelV2 {
         // stored: tearing down a socket that already authenticated would drop audio for a
         // round-trip that is already live, and a second bind would race the first.
         lock.lock()
-        if udp != nil || udpBinding { lock.unlock(); return }
-        udpBinding = true
+        if udp != nil || bindingEpoch == udpEpoch { lock.unlock(); return }
+        let epoch = udpEpoch
+        bindingEpoch = epoch
         lock.unlock()
 
         let channel = udpChannelFactory()
@@ -344,8 +363,20 @@ final class VoiceChannelV2 {
         channel.onAcknowledged = { [weak self] codec, _ in
             self?.configureRoom(codec)
         }
-        channel.onFailed = { [weak self] reason in
-            self?.listener?.onDegraded("udp: \(reason)")
+        channel.onFailed = { [weak self, weak channel] reason in
+            guard let self = self else { return }
+            self.lock.lock()
+            guard epoch == self.udpEpoch else { self.lock.unlock(); return } // that room was left already
+            let wasCarrying = self.udp != nil && self.udp === channel
+            if wasCarrying { self.udp = nil }
+            self.lock.unlock()
+            if wasCarrying {
+                // It was working and died (network change): ask for one fresh attempt. If that
+                // fails too, the relay's next renewed token tries again.
+                channel?.close()
+                self.control?.sendText("{\"type\":\"udp_token_refresh\"}")
+            }
+            self.listener?.onDegraded("udp: \(reason)")
         }
 
         let codec = wantsOpus ? CallumProtocol.codecOpus : CallumProtocol.codecPcm16
@@ -357,23 +388,24 @@ final class VoiceChannelV2 {
         // bind() blocks waiting for the ack, and the ack handler re-enters
         // this channel, so it runs off the caller's thread.
         udpQueue.async {
-            defer { self.lock.lock(); self.udpBinding = false; self.lock.unlock() }
             let ok = channel.bind(host: host, port: UInt16(truncatingIfNeeded: port), token: token,
                                   room: room, peer: peer, codec: codec, frameMs: frameMs,
                                   spatial: spatial, bitrateBitsPerSecond: bitrate,
                                   timeoutSeconds: timeout)
-            if ok {
-                self.lock.lock()
-                self.udp = channel
-                self.lock.unlock()
-            } else {
-                channel.close()
-                // In `udp` mode the frame never rides the WebSocket, so the
-                // failure has to be named, not smoothed over. `auto` keeps the
-                // historic silent-keep-WS behaviour (framing identical).
-                if mode == .udp {
-                    self.listener?.onDegraded("udp transport required: handshake to \(host):\(port) failed; audio is not falling back to the WebSocket carrier")
-                }
+            self.lock.lock()
+            let current = epoch == self.udpEpoch
+            let accepted = ok && current && channel.isBound
+            if accepted { self.udp = channel }
+            if self.bindingEpoch == epoch { self.bindingEpoch = 0 }
+            self.lock.unlock()
+            guard !accepted else { return }
+
+            channel.close()
+            // In `udp` mode the frame never rides the WebSocket, so the
+            // failure has to be named, not smoothed over. `auto` keeps the
+            // historic silent-keep-WS behaviour (framing identical).
+            if mode == .udp && current {
+                self.listener?.onDegraded("udp transport required: handshake to \(host):\(port) failed; audio is not falling back to the WebSocket carrier")
             }
         }
     }
@@ -691,12 +723,14 @@ final class VoiceChannelV2 {
     func deactivate() {
         closeUdp()
         lock.lock()
+        room = ""
         activeFlag = false
         lock.unlock()
     }
 
     private func closeUdp() {
         lock.lock()
+        udpEpoch += 1
         let existing = udp
         udp = nil
         lock.unlock()

@@ -256,8 +256,9 @@ final class VoiceChannelV2Tests: XCTestCase {
         let vector = CallumProtocolTests.hexToData(CallumProtocolTests.spatialVector)
         XCTAssertTrue(channel.tryHandleBinary(vector))
         XCTAssertEqual(listener.positions.count, 1)
-        XCTAssertEqual(listener.positions.first?.x, 1.5, accuracy: 1e-5)
-        XCTAssertEqual(listener.positions.first?.z, -2.25, accuracy: 1e-5)
+        let position = try XCTUnwrap(listener.positions.first)
+        XCTAssertEqual(position.x, 1.5, accuracy: 1e-5)
+        XCTAssertEqual(position.z, -2.25, accuracy: 1e-5)
     }
 
     func testCapturedAudioFallsBackToPcmInV2WhenCodecMissing() {

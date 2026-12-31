@@ -2,6 +2,9 @@
 
 import Foundation
 import AVFoundation
+#if os(iOS)
+import UIKit
+#endif
 
 /// Audio engine for iOS/macOS using AVAudioEngine.
 ///
@@ -57,6 +60,9 @@ public final class AudioEngine {
     /// The host app's own engine whose input node carries the capture tap
     /// (set by `attach(to:)`), or nil when the SDK owns capture.
     private var hostEngine: AVAudioEngine?
+
+    /// Test seam: connection tests turn the microphone on where there is none.
+    var usesNoHardware = false
 
     /// When set, decoded peer PCM is delivered here INSTEAD of the SDK's
     /// internal player/environment graph: the app mixes/plays it itself
@@ -134,14 +140,10 @@ public final class AudioEngine {
         }
 
         if autoGainControlRequested {
-            // Note: `setVoiceProcessingAGCEnabled(_:)` has existed on
-            // AVAudioInputNode since iOS 13 but no longer shows its own page
-            // in the current documentation set; the read-back property
-            // `isVoiceProcessingAGCEnabled` IS documented. We trust the
-            // read-back, so a silent no-op still reports AGC as not applied.
-            input.setVoiceProcessingAGCEnabled(true)
+            // Read back below, so a silent no-op still reports AGC as not applied.
+            input.isVoiceProcessingAGCEnabled = true
         } else {
-            input.setVoiceProcessingAGCEnabled(false)
+            input.isVoiceProcessingAGCEnabled = false
         }
 
         graphLock.lock()
@@ -164,13 +166,15 @@ public final class AudioEngine {
     /// Start capturing audio from microphone. When a host engine was attached
     /// via `attach(to:)`, no SDK-owned capture graph is started: the tap on
     /// the host engine's input node already feeds `onAudioCaptured`.
-    public func startCapture() {
+    /// Returns false when capture could not start; `onError` says why.
+    @discardableResult
+    public func startCapture() -> Bool {
         graphLock.lock()
-        if captureRunning { graphLock.unlock(); return }
-        if hostEngine != nil {
+        if captureRunning { graphLock.unlock(); return true }
+        if hostEngine != nil || usesNoHardware {
             captureRunning = true
             graphLock.unlock()
-            return
+            return true
         }
         graphLock.unlock()
 
@@ -188,7 +192,7 @@ public final class AudioEngine {
             try session.setActive(true)
         } catch {
             onError?("Failed to configure audio session: \(error.localizedDescription)")
-            return
+            return false
         }
         #endif
 
@@ -209,6 +213,11 @@ public final class AudioEngine {
         attachPlatformEffects(to: engine)
 
         let inputFormat = engine.inputNode.outputFormat(forBus: 0)
+        // Installing a tap with an empty format raises an exception that Swift cannot catch.
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            onError?("No microphone is available")
+            return false
+        }
         graphLock.lock()
         observedCaptureRate = inputFormat.sampleRate
         graphLock.unlock()
@@ -233,9 +242,11 @@ public final class AudioEngine {
             #endif
             graphLock.unlock()
             for player in players { player.play() }
+            return true
         } catch {
             engine.inputNode.removeTap(onBus: 0)
             onError?("Failed to start audio engine: \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -381,8 +392,8 @@ public final class AudioEngine {
     /// environment node.
     public func configureSpatial(min: Float, max: Float) {
         graphLock.lock()
-        spatialMinDistance = max(0.0001, min)
-        spatialMaxDistance = max(spatialMinDistance + 0.0001, max)
+        spatialMinDistance = Swift.max(0.0001, min)
+        spatialMaxDistance = Swift.max(spatialMinDistance + 0.0001, max)
         let environments = peerPlayback.values.map { $0.environment }
         graphLock.unlock()
         for env in environments {
@@ -399,7 +410,7 @@ public final class AudioEngine {
         let environments = peerPlayback.values.map { $0.environment }
         graphLock.unlock()
         for env in environments {
-            env.listenerPosition = AVAudio3DPoint(x: Double(x), y: Double(y), z: Double(z))
+            env.listenerPosition = AVAudio3DPoint(x: x, y: y, z: z)
         }
     }
 
@@ -410,7 +421,7 @@ public final class AudioEngine {
         let environments = peerPlayback.values.map { $0.environment }
         graphLock.unlock()
         for env in environments {
-            env.listenerOrientation = AVAudio3DVector(x: Double(sin(radians)), y: 0, z: Double(cos(radians)))
+            env.listenerVectorOrientation = AudioEngine.orientation(yaw: radians)
         }
     }
 
@@ -428,7 +439,8 @@ public final class AudioEngine {
         }
 
         guard let peer = peer else { return }
-        peer.environment.position = AVAudio3DPoint(x: Double(x), y: Double(y), z: Double(z))
+        // The environment spatializes its inputs, so the source position belongs to the player.
+        peer.player.position = AVAudio3DPoint(x: x, y: y, z: z)
         peer.player.volume = min(max(gain, 0.0), 2.0)
     }
 
@@ -523,14 +535,19 @@ public final class AudioEngine {
     }
 
     private func applySpatialParameters(to env: AVAudioEnvironmentNode) {
-        env.distanceModel = .inverse
-        env.referenceDistance = spatialMinDistance
-        env.maximumDistance = spatialMaxDistance
-        env.rolloffFactor = 1.0
-        env.panningMode = .equalPower
+        env.distanceAttenuationParameters.distanceAttenuationModel = .inverse
+        env.distanceAttenuationParameters.referenceDistance = spatialMinDistance
+        env.distanceAttenuationParameters.maximumDistance = spatialMaxDistance
+        env.distanceAttenuationParameters.rolloffFactor = 1.0
         env.reverbParameters.enable = false
-        env.listenerPosition = AVAudio3DPoint(x: Double(listenerX), y: Double(listenerY), z: Double(listenerZ))
-        env.listenerOrientation = AVAudio3DVector(x: Double(sin(listenerYawRadians)), y: 0, z: Double(cos(listenerYawRadians)))
+        env.listenerPosition = AVAudio3DPoint(x: listenerX, y: listenerY, z: listenerZ)
+        env.listenerVectorOrientation = AudioEngine.orientation(yaw: listenerYawRadians)
+    }
+
+    /// Yaw 0 looks down +Z, as in `SpatialField`.
+    private static func orientation(yaw: Float) -> AVAudio3DVectorOrientation {
+        return AVAudio3DVectorOrientation(forward: AVAudio3DVector(x: sin(yaw), y: 0, z: cos(yaw)),
+                                          up: AVAudio3DVector(x: 0, y: 1, z: 0))
     }
 
     /// Attaches a player+environment pair for a peer. Caller must NOT hold
@@ -548,6 +565,7 @@ public final class AudioEngine {
 
         let player = AVAudioPlayerNode()
         let environment = AVAudioEnvironmentNode()
+        player.renderingAlgorithm = .equalPowerPanning
         engine.attach(player)
         engine.attach(environment)
         applySpatialParameters(to: environment)
@@ -691,6 +709,3 @@ public final class AudioEngine {
     }
 }
 
-#if os(iOS)
-import UIKit
-#endif

@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift build --build-tests
+      - run: swift test --skip-build
+      - name: Build for iOS
+        run: |
+          xcodebuild -list
+          xcodebuild build -scheme swift-callum-voice -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO -quiet

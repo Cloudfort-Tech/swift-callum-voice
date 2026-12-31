@@ -15,9 +15,6 @@ import XCTest
 ///    measured reason the overrides exist: the hosted control plane is behind
 ///    a domain/reverse proxy (`callem.cloudfort.ir`) while UDP only answers
 ///    on a raw public IP (`194.62.43.188:1111`).
-///
-/// NOTE: no Apple toolchain exists on the machine that authored these tests;
-/// they are statically reviewed, not executed here.
 final class TransportModeTests: XCTestCase {
 
     // MARK: - Fakes
@@ -230,6 +227,39 @@ final class TransportModeTests: XCTestCase {
         XCTAssertEqual(control.binaries.count, 0)
         XCTAssertEqual(plane.audioSends.count, 1)
         XCTAssertEqual(listener.degraded.count, 0, "auto must not degrade a successful bind")
+    }
+
+    /// The relay issues the token while the client is still in the lobby.
+    func testATokenFromTheLobbyBindsOnJoinAndADeadPlaneIsRebuilt() {
+        let control = RecordingControl()
+        let listener = RecordingListener()
+        var planes: [FakeUdpPlane] = []
+        let channel = VoiceChannelV2(config: makeConfig(mode: .auto), control: control, listener: listener)
+        channel.udpChannelFactory = {
+            let plane = FakeUdpPlane(succeeds: true)
+            planes.append(plane)
+            return plane
+        }
+
+        XCTAssertTrue(channel.onControlText(tokenPush(host: "127.0.0.1", port: 4711)))
+        XCTAssertTrue(planes.isEmpty, "there is no room to bind to yet")
+        channel.setRoom("room-42")
+        channel.announce()
+        XCTAssertTrue(waitUntil { channel.hasUdp }, "joining must use the stored token")
+
+        planes[0].onFailed?("went silent")
+        XCTAssertFalse(channel.hasUdp)
+        XCTAssertEqual(control.texts.filter { $0.contains("udp_token_refresh") }.count, 1)
+        XCTAssertTrue(channel.onControlText(tokenPush(host: "127.0.0.1", port: 4711)))
+        XCTAssertTrue(waitUntil { channel.hasUdp }, "a fresh token must rebuild the plane")
+        XCTAssertEqual(planes.count, 2)
+
+        // Changing rooms needs a plane that is authenticated for the new one.
+        channel.setRoom("room-43")
+        XCTAssertFalse(channel.hasUdp)
+        channel.announce()
+        XCTAssertTrue(waitUntil { channel.hasUdp })
+        XCTAssertEqual(planes.count, 3)
     }
 
     // MARK: - 4. override beats the advertised endpoint

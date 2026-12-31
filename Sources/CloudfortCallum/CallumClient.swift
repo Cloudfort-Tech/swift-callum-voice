@@ -88,7 +88,7 @@ public final class CallumClient {
     }
 
     private var pendings: [Pending] = []
-    private let observers = NSHashTable<VoiceEventListener>.weakObjects()
+    private let observers = NSHashTable<AnyObject>.weakObjects()
 
     /// Create a client from an API key alone — the quickstart in the docs.
     ///
@@ -214,7 +214,7 @@ public final class CallumClient {
     public func enableSpeaker() async { await mainFireAndForget { [weak self] in self?.voice.enableSpeaker() } }
     public func disableSpeaker() async { await mainFireAndForget { [weak self] in self?.voice.disableSpeaker() } }
     public func toggleSpeaker() async -> Bool {
-        await callOnMain { [weak self] -> Bool in self?.voice.toggleSpeaker() ?? false }
+        await callOnMain { [weak self] () -> Bool in self?.voice.toggleSpeaker() ?? false }
     }
     public var isSpeakerEnabled: Bool { voice.isSpeakerEnabled() }
 
@@ -379,7 +379,7 @@ public final class CallumClient {
             pending.timeoutWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
 
-            DispatchQueue.main.async(action)
+            DispatchQueue.main.async(execute: action)
         }
     }
 
@@ -436,7 +436,7 @@ public final class CallumClient {
 
     private func fanOut(_ forward: (VoiceEventListener) -> Void) {
         stateLock.lock()
-        let snapshot = observers.allObjects
+        let snapshot = observers.allObjects.compactMap { $0 as? VoiceEventListener }
         stateLock.unlock()
         for observer in snapshot { forward(observer) }
     }

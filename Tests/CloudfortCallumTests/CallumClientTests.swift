@@ -33,9 +33,9 @@ final class CallumClientTests: XCTestCase {
     /// The quickstart's `try await client.joinRoom("game-lobby")` must exist
     /// with this exact async/throws shape.
     func testQuickstartJoinRoomSignatureCompiles() {
-        let join: (CallumClient, String) async throws -> Void = CallumClient.joinRoom(_:)
-        let connect: (CallumClient) async throws -> Void = CallumClient.connect
-        let enableMic: (CallumClient) async throws -> Void = CallumClient.enableMic
+        let join: (CallumClient, String) async throws -> Void = { try await $0.joinRoom($1) }
+        let connect: (CallumClient) async throws -> Void = { try await $0.connect() }
+        let enableMic: (CallumClient) async throws -> Void = { try await $0.enableMic() }
         _ = (join, connect, enableMic)
     }
 
@@ -49,10 +49,10 @@ final class CallumClientTests: XCTestCase {
     func testAsyncSurfaceSignatures() {
         // Every advertised async operation must be async and, where it can
         // fail, throwing.
-        let leave: (CallumClient) async throws -> Void = CallumClient.leaveRoom
-        let disconnect: (CallumClient) async -> Void = CallumClient.disconnect
-        let toggle: (CallumClient) async throws -> Bool = CallumClient.toggleMic
-        let speaker: (CallumClient) async -> Bool = CallumClient.toggleSpeaker
+        let leave: (CallumClient) async throws -> Void = { try await $0.leaveRoom() }
+        let disconnect: (CallumClient) async -> Void = { await $0.disconnect() }
+        let toggle: (CallumClient) async throws -> Bool = { try await $0.toggleMic() }
+        let speaker: (CallumClient) async -> Bool = { await $0.toggleSpeaker() }
         _ = (leave, disconnect, toggle, speaker)
     }
 

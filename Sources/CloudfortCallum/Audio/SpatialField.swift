@@ -41,15 +41,15 @@ public final class SpatialField {
         let dist = max(minDistance, Float(sqrt(Double(dx * dx) + Double(dy * dy) + Double(dz * dz))))
 
         let span = max(0.001, maxDistance - minDistance)
-        let falloff = clamp(1 - (dist - minDistance) / span, 0, 1)
+        let falloff = Self.clamp(1 - (dist - minDistance) / span, 0, 1)
 
         // Equal-power pan from the azimuth relative to where the listener looks.
         let forward = dx * Float(sin(Double(yawRadians))) + dz * Float(cos(Double(yawRadians)))
         let right = dx * Float(cos(Double(yawRadians))) - dz * Float(sin(Double(yawRadians)))
         let azimuth = Float(atan2(Double(right), Double(abs(forward) < 1e-4 ? 1e-4 : forward)))
-        let t = clamp(0.5 + azimuth / Float.pi * 0.5, 0, 1)
+        let t = Self.clamp(0.5 + azimuth / Float.pi * 0.5, 0, 1)
 
-        let master = falloff * clamp(sourceGain, 0, 2)
+        let master = falloff * Self.clamp(sourceGain, 0, 2)
         return SpatialGains(
             left: master * Float(cos(Double(t) * Double.pi * 0.5)),
             right: master * Float(sin(Double(t) * Double.pi * 0.5)),
