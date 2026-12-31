@@ -147,10 +147,12 @@ final class ConnectionTests: XCTestCase {
         XCTAssertTrue(client.isConnected())
     }
 
-    func testSpeakerCanBeTurnedOff() {
-        XCTAssertTrue(client.toggleSpeaker())
+    func testSpeakerCanBeTurnedOffAndOnAgain() {
+        XCTAssertTrue(client.isSpeakerEnabled())
         XCTAssertFalse(client.toggleSpeaker())
         XCTAssertFalse(client.isSpeakerEnabled())
+        XCTAssertTrue(client.toggleSpeaker())
+        XCTAssertTrue(client.isSpeakerEnabled())
     }
 
     func testNamedHostsDefaultToTls() {
