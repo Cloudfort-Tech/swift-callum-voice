@@ -56,6 +56,26 @@ final class CallumClientTests: XCTestCase {
         _ = (leave, disconnect, toggle, speaker)
     }
 
+    /// The engine routes a call to the loudspeaker (`.defaultToSpeaker`, and
+    /// `overrideOutputAudioPort(.speaker)` on demand), but the client reported a
+    /// `false` speaker state for that same call: `isSpeakerEnabled()` contradicted
+    /// what the user heard, and the first `toggleSpeaker()` "enabled" a route the
+    /// phone was already on, which reads as a dead button.
+    ///
+    /// Asserted on `VoiceClient`, the object that owns the state: the published
+    /// `CallumClient` facade dispatches to the main queue, and an XCTest already
+    /// running on the main actor would wait on itself.
+    func testLoudspeakerIsTheDefaultAndTheFirstToggleMovesTheRoute() {
+        let client = VoiceClient(
+            config: VoiceConfig(server: "example.invalid", apiKey: "vc_live_TEST_KEY", peerId: "peer-A"),
+            audio: AudioEngine())
+        XCTAssertTrue(client.isSpeakerEnabled(), "a fresh call is audible on the loudspeaker")
+        XCTAssertFalse(client.toggleSpeaker(), "the first tap has to actually move the route")
+        XCTAssertFalse(client.isSpeakerEnabled())
+        XCTAssertTrue(client.toggleSpeaker(), "toggling back returns to the audible default")
+        client.dispose()
+    }
+
     func testExternalAudioBridgeSurface() {
         let client = CallumClient(apiKey: "vc_live_TEST_KEY")
         // The AudioKit bridge is push/pull PCM over AVAudioEngine only; no

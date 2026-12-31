@@ -22,7 +22,11 @@ public class VoiceClient {
     private var state: VoiceClientState = .disconnected
     private var currentRoom: String?
     private var micEnabled = false
-    private var speakerEnabled = false
+    // AudioEngine configures the session with .defaultToSpeaker, so a fresh call is audible on
+    // the loudspeaker and the client has to say so: a false default made isSpeakerEnabled
+    // contradict what the user hears, and the first toggleSpeaker() enabled a route the phone
+    // was already on.
+    private var speakerEnabled = true
     private var reconnectAttempts = 0
     /// True from the first successful connect until `disconnect()`: a drop is unexpected.
     private var mayReconnect = false
@@ -896,6 +900,21 @@ extension VoiceClient: VoiceChannelV2.Listener {
 
     func onCodecConfigured(_ roomCodec: String) {
         listener?.onCodecChanged(codec: roomCodec)
+    }
+
+    func onPeersListed(_ listed: [String]) {
+        // The relay named these peers in its handshake / room-switch answer. One that
+        // has not spoken yet is still in the room, and an app that only lists the
+        // streams it can hear reports an empty call.
+        for peerId in listed {
+            if peerId.isEmpty || peerId == config.peerId { continue }
+            peersLock.lock()
+            let alreadyKnown = peers[peerId] != nil
+            if !alreadyKnown { peers[peerId] = PeerState(peerId: peerId) }
+            peersLock.unlock()
+
+            if !alreadyKnown { listener?.onPeerJoined(peerId: peerId) }
+        }
     }
 }
 

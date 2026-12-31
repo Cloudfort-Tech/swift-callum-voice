@@ -200,10 +200,12 @@ final class VoiceChannelV2Tests: XCTestCase {
         var positions: [(peerId: String, x: Float, y: Float, z: Float)] = []
         var degraded: [String] = []
         var codecs: [String] = []
+        var listed: [String] = []
         func onPcmReady(peerId: String, samples: [Int16]) { pcm.append((peerId, samples)) }
         func onPeerPosition(peerId: String, x: Float, y: Float, z: Float) { positions.append((peerId, x, y, z)) }
         func onDegraded(_ reason: String) { degraded.append(reason) }
         func onCodecConfigured(_ roomCodec: String) { codecs.append(roomCodec) }
+        func onPeersListed(_ peers: [String]) { listed.append(contentsOf: peers) }
     }
 
     private func makeChannel() -> (VoiceChannelV2, SpyControl, SpyListener) {

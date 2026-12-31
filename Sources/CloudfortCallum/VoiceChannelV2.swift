@@ -24,6 +24,10 @@ final class VoiceChannelV2 {
         func onDegraded(_ reason: String)
         /// The room's negotiated codec ("opus" or "pcm16") is now pinned.
         func onCodecConfigured(_ roomCodec: String)
+        /// The relay named the room's current members in its `hello_ack` /
+        /// `join_ack`. A peer that has not spoken yet is still in the room, and a
+        /// client that only lists the streams it can hear reports an empty call.
+        func onPeersListed(_ peers: [String])
     }
 
     private let configLock = NSLock()
@@ -181,6 +185,11 @@ final class VoiceChannelV2 {
         sessionMode = transportModeValue()
         udpRequiredReported = false
         lock.unlock()
+
+        // The relay pushes its token at connect, before a room has been chosen, and
+        // only re-pushes it at the half-life. A client that binds on the token alone
+        // therefore never reaches UDP in the room it actually joined.
+        bindUdp()
     }
 
     private func transportModeValue() -> CallumTransportMode {
@@ -261,6 +270,20 @@ final class VoiceChannelV2 {
 
         case "hello_ack", "join_ack":
             if let codec = json["codec"] as? String { configureRoom(codec) }
+            // The relay names the room's members in this answer. Without it a peer
+            // only becomes visible once its audio arrives, so a room where nobody is
+            // talking reads as "no peers" on this SDK while a browser lists them fine.
+            // An ack that answers a room this client already left must not repopulate
+            // the list, so the room it echoes is checked when it carries one.
+            lock.lock()
+            let currentRoom = room
+            lock.unlock()
+            if !currentRoom.isEmpty,
+               let listed = json["peers"] as? [Any],
+               (json["room"] as? String).map { $0 == currentRoom } ?? true {
+                listener?.onPeersListed(listed.map { "\($0)" })
+            }
+            bindUdp()
             return true
 
         case "pong":

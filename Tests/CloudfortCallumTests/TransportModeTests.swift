@@ -31,10 +31,12 @@ final class TransportModeTests: XCTestCase {
         var positions: [(peerId: String, x: Float, y: Float, z: Float)] = []
         var degraded: [String] = []
         var codecs: [String] = []
+        var listed: [String] = []
         func onPcmReady(peerId: String, samples: [Int16]) { pcm.append((peerId, samples)) }
         func onPeerPosition(peerId: String, x: Float, y: Float, z: Float) { positions.append((peerId, x, y, z)) }
         func onDegraded(_ reason: String) { degraded.append(reason) }
         func onCodecConfigured(_ roomCodec: String) { codecs.append(roomCodec) }
+        func onPeersListed(_ peers: [String]) { listed.append(contentsOf: peers) }
     }
 
     /// A UDP plane that records what it was asked to bind to instead of
@@ -321,5 +323,51 @@ final class TransportModeTests: XCTestCase {
         channel.setRoom("room-42") // rejoin boundary
         XCTAssertTrue(channel.sendCaptured(loud))
         XCTAssertEqual(control.binaries.count, 1, "after the next join the WebSocket carrier takes over")
+    }
+
+    // MARK: - 8. the room arrives after the token, so the bind is retried
+
+    func testTokenIssuedBeforeTheRoomBindsWhenTheRoomIsChosen() {
+        let control = RecordingControl()
+        let listener = RecordingListener()
+        let plane = FakeUdpPlane(succeeds: true)
+        let channel = makeChannel(makeConfig(mode: .auto), control: control,
+                                  listener: listener, plane: plane)
+
+        // The relay pushes its credential at connect, before any room is joined.
+        XCTAssertTrue(channel.onControlText(tokenPush(host: "127.0.0.1", port: 4711)))
+        XCTAssertFalse(waitUntil({ plane.bindCalls > 0 }, timeout: 0.5),
+                       "nothing can be handshaked without a room: the room travels in the UDP handshake")
+
+        channel.setRoom("room-42")
+        XCTAssertTrue(waitUntil({ channel.hasUdp }),
+                      "choosing the room has to complete the bind the connect-time token started")
+        XCTAssertEqual(channel.transportName, "udp")
+    }
+
+    // MARK: - 9. the handshake answer names peers that have not spoken yet
+
+    func testAckNamesRoomMembersThatHaveNotSpoken() {
+        let control = RecordingControl()
+        let listener = RecordingListener()
+        let plane = FakeUdpPlane(succeeds: true)
+        let channel = makeChannel(makeConfig(mode: .auto), control: control,
+                                  listener: listener, plane: plane)
+        channel.setRoom("room-42")
+
+        // hello_ack carries no room field; join_ack echoes it.
+        XCTAssertTrue(channel.onControlText(
+            "{\"type\":\"hello_ack\",\"proto\":2,\"codec\":\"pcm16\",\"peers\":[\"swift-A\",\"web-C\"]}"))
+        XCTAssertEqual(listener.listed, ["web-C"], "this client's own id is not a peer")
+
+        // An ack for a room this client already left must not repopulate the list.
+        listener.listed.removeAll()
+        XCTAssertTrue(channel.onControlText(
+            "{\"type\":\"join_ack\",\"proto\":2,\"codec\":\"pcm16\",\"room\":\"old-room\",\"peers\":[\"web-D\"]}"))
+        XCTAssertTrue(listener.listed.isEmpty)
+
+        XCTAssertTrue(channel.onControlText(
+            "{\"type\":\"join_ack\",\"proto\":2,\"codec\":\"pcm16\",\"room\":\"room-42\",\"peers\":[\"web-E\"]}"))
+        XCTAssertEqual(listener.listed, ["web-E"])
     }
 }
