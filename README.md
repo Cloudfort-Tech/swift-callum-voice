@@ -248,7 +248,7 @@ vectors, clamp, seq) never depend on the codec.
 ```
 (repo root = swift-callum-voice.git)
 ├── Package.swift                          # SPM manifest; product = CloudfortCallum
-├── CloudfortCallum.podspec                # CocoaPods spec, version 0.1.0
+├── CloudfortCallum.podspec                # CocoaPods spec, version 0.1.1
 ├── Sources/
 │   └── CloudfortCallum/
 │       ├── CallumClient.swift             # Published async/await facade (init(apiKey:), joinRoom, …)
@@ -334,7 +334,7 @@ Or add to your Xcode project:
 
 ### CocoaPods
 
-The podspec ships at `0.1.0`, so pin it explicitly (`:tag`/`:commit` if you track the
+The podspec ships at `0.1.1`, so pin it explicitly (`:tag`/`:commit` if you track the
 branch) until the spec is published to a pod repo:
 
 ```ruby
@@ -844,11 +844,11 @@ libopus واقعی فعال می‌شود و در غیر این صورت PCM د�
 می‌رود و رویداد degraded صادر می‌شود؛ پل AudioKit فقط AVFoundation است و
 ادعای تست‌شده با خود AudioKit نمی‌کنیم. این مخزن روی ماشین توسعه‌دهنده با
 Swift toolchain کامپایل نشده (ابزار Xcode در دسترس نبود)؛ قبل از انتشار
-tag 0.1.0 حتماً روی macOS/Xcode بیلد و تست بگیرید.
+tag 0.1.1 حتماً روی macOS/Xcode بیلد و تست بگیرید.
 
 (English: nothing here is compile-verified on the authoring machine — there
 is no Swift toolchain available. Build and run `Tests/CloudfortCallumTests`
-on macOS/Xcode before tagging `0.1.0` and pushing the podspec.)
+on macOS/Xcode before tagging `0.1.1` and pushing the podspec.)
 
 ### انتخاب پروتکل انتقال (UDP یا WebSocket)
 
