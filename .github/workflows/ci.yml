@@ -15,8 +15,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: swift build --build-tests
-      - run: swift test --skip-build
+      - name: swift test
+        run: |
+          set -o pipefail
+          swift test --skip-build 2>&1 | tee test.log
+      - name: Name the failing tests
+        if: failure()
+        run: |
+          [ -f test.log ] || exit 0
+          grep -E "error:|Fatal error|unexpected signal" test.log | head -9 | cut -c1-600 |
+            while IFS= read -r line; do echo "::error title=swift test::$line"; done
       - name: Build for iOS
+        if: success() || failure()
         run: |
           xcodebuild -list
           xcodebuild build -scheme swift-callum-voice -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO -quiet
