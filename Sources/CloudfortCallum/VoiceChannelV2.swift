@@ -281,7 +281,9 @@ final class VoiceChannelV2 {
             if !currentRoom.isEmpty,
                let listed = json["peers"] as? [Any],
                (json["room"] as? String).map { $0 == currentRoom } ?? true {
-                listener?.onPeersListed(listed.map { "\($0)" })
+                // The relay may list this client too; its own id is not a peer.
+                let others = listed.map { "\($0)" }.filter { !$0.isEmpty && $0 != config.peerId }
+                if !others.isEmpty { listener?.onPeersListed(others) }
             }
             bindUdp()
             return true
