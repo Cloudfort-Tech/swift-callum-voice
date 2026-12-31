@@ -214,7 +214,7 @@ public final class CallumClient {
     public func enableSpeaker() async { await mainFireAndForget { [weak self] in self?.voice.enableSpeaker() } }
     public func disableSpeaker() async { await mainFireAndForget { [weak self] in self?.voice.disableSpeaker() } }
     public func toggleSpeaker() async -> Bool {
-        await callOnMain { [weak self] -> Bool in self?.voice.toggleSpeaker() ?? false }
+        await callOnMain { [weak self] () -> Bool in self?.voice.toggleSpeaker() ?? false }
     }
     public var isSpeakerEnabled: Bool { voice.isSpeakerEnabled() }
 

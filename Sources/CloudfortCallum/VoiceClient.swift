@@ -2,7 +2,8 @@
 
 import Foundation
 
-/// Cross-platform voice-chat client for iOS/macOS
+/// Cross-platform voice-chat client for iOS/macOS. Call it from the main thread;
+/// connection events are handled there too.
 public class VoiceClient {
     private static let speakingThresholdCheckSeconds = 0.08
     private static let speakingRmsThreshold = 0.012
@@ -23,13 +24,18 @@ public class VoiceClient {
     private var micEnabled = false
     private var speakerEnabled = false
     private var reconnectAttempts = 0
+    /// True from the first successful connect until `disconnect()`: a drop is unexpected.
+    private var mayReconnect = false
+    private var reconnectWork: DispatchWorkItem?
+    /// Tells the current socket from the ones it replaced; their late events are ignored.
+    private var connectionId = 0
+    private let connectionLock = NSLock()
     private var prevRoom: String?
     private var prevMicEnabled = false
 
     private var peers: [String: PeerState] = [:]
     private let peersLock = NSLock()
     private var speakingTimer: Timer?
-    private var reconnectTimer: Timer?
     private var latencyTimer: Timer?
 
     private var degradedReason: String?
@@ -129,7 +135,7 @@ public class VoiceClient {
 
     /// Check if connected
     public func isConnected() -> Bool {
-        return state >= .connected
+        return state == .connected || state == .inRoom
     }
 
     /// Check if in room
@@ -292,55 +298,85 @@ public class VoiceClient {
         return stats
     }
 
-    /// Connect to server
+    /// Connect to server. While a reconnect is pending this tries again at once.
     public func connect() {
-        if state >= .connected { return }
+        if isConnected() || state == .connecting { return }
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        if state != .reconnecting {
+            reconnectAttempts = 0
+            mayReconnect = false
+            prevRoom = nil
+            prevMicEnabled = false
+        }
+        openSocket()
+    }
 
+    private func openSocket() {
         setState(.connecting)
 
-        let scheme = config.useTls ?? false ? "wss" : "ws"
-        let encodedPeerId = config.peerId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.peerId
-        let encodedApiKey = config.apiKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.apiKey
-
-        var urlString = "\(scheme)://\(config.server)/ws?room=__lobby__&peer=\(encodedPeerId)&api_key=\(encodedApiKey)"
+        let scheme = (config.useTls ?? VoiceConfig.defaultsToTls(config.server)) ? "wss" : "ws"
+        var urlString = "\(scheme)://\(config.server)/ws?room=__lobby__&peer=\(queryValue(config.peerId))&api_key=\(queryValue(config.apiKey))"
         if let channel = channel {
             // Announce v2 on the handshake so the relay offers the UDP plane.
             urlString += channel.queryParams()
         }
 
         guard let url = URL(string: urlString) else {
+            setState(.disconnected)
             raiseError(NSError(domain: "VoiceClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid URL"]))
             return
         }
 
-        urlSession = URLSession(configuration: .default)
-        webSocket = urlSession?.webSocketTask(with: url)
+        let id = nextConnectionId()
+        let events = SocketEvents(
+            onOpen: { [weak self] in
+                DispatchQueue.main.async { self?.handleOpen(id) }
+            },
+            onEnd: { [weak self] error, refusal in
+                DispatchQueue.main.async { self?.handleEnd(id, error: error, refusal: refusal) }
+            })
+        let session = URLSession(configuration: .default, delegate: events, delegateQueue: nil)
+        let socket = session.webSocketTask(with: url)
+        socket.maximumMessageSize = 1 << 20
+        urlSession = session
+        webSocket = socket
+        socket.resume()
+        receiveMessage(from: socket, id: id)
+    }
 
-        webSocket?.resume()
-        receiveMessage()
-
-        // Wait for actual WebSocket connection before firing onConnected
-        verifyConnection(maxAttempts: 40) // up to 2s at 50ms intervals
+    /// Escapes everything that has a meaning in a query, `&` and `+` included.
+    private func queryValue(_ value: String) -> String {
+        var allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 
     /// Disconnect from server
     public func disconnect() {
-        config.autoReconnect = false
+        stopReconnecting()
         cleanup()
         setState(.disconnected)
         listener?.onDisconnected()
     }
 
+    private func stopReconnecting() {
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        mayReconnect = false
+        prevRoom = nil
+        prevMicEnabled = false
+    }
+
     /// Join a room
     public func joinRoom(_ roomId: String) {
-        guard state >= .connected else {
+        guard isConnected() else {
             raiseError(NSError(domain: "VoiceClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Not connected"]))
             return
         }
 
-        if currentRoom != nil {
-            leaveRoom()
-        }
+        // The join itself moves this peer on the relay, so no separate leave is sent.
+        exitRoom()
 
         degradedReason = nil
         audio.startPlayback()
@@ -356,12 +392,17 @@ public class VoiceClient {
             "peer": config.peerId,
             "sampleRate": audio.getSampleRate()
         ]
-        if config.useProtocolV2 {
+        if let channel = channel {
             joinObj["proto"] = 2
-            joinObj["codec"] = config.useOpus ? "opus" : "pcm16"
+            joinObj["codec"] = channel.wantedCodecName
             joinObj["frame_ms"] = config.opusFrameMilliseconds
-            joinObj["spatial"] = config.enableSpatialAudio ? 1 : 0
+            joinObj["spatial"] = config.enableSpatialAudio
         }
+
+        peersLock.lock()
+        currentRoom = roomId
+        peersLock.unlock()
+        setState(.inRoom)
 
         if let jsonData = try? JSONSerialization.data(withJSONObject: joinObj),
            let jsonString = String(data: jsonData, encoding: .utf8) {
@@ -371,15 +412,13 @@ public class VoiceClient {
         // Declares v2 intent: the relay pins the room codec and issues a UDP token.
         channel?.announce()
 
-        currentRoom = roomId
-        setState(.inRoom)
-
         // Start speaking detection timer
-        DispatchQueue.main.async { [weak self] in
-            self?.speakingTimer = Timer.scheduledTimer(withTimeInterval: VoiceClient.speakingThresholdCheckSeconds, repeats: true) { [weak self] _ in
-                self?.checkSpeaking()
-            }
+        speakingTimer?.invalidate()
+        let timer = Timer(timeInterval: VoiceClient.speakingThresholdCheckSeconds, repeats: true) { [weak self] _ in
+            self?.checkSpeaking()
         }
+        speakingTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
 
         startLatencyProbes()
 
@@ -389,15 +428,22 @@ public class VoiceClient {
     /// Leave current room
     public func leaveRoom() {
         guard currentRoom != nil else { return }
+        // Without this the relay keeps the seat and goes on sending the room's audio.
+        sendText("{\"type\":\"leave\"}")
+        exitRoom()
+    }
+
+    /// Leaves the room on this device only.
+    private func exitRoom() {
+        guard let room = currentRoom else { return }
 
         stopMic()
         speakingTimer?.invalidate()
         speakingTimer = nil
         stopLatencyProbes()
 
-        let room = currentRoom
-
         peersLock.lock()
+        currentRoom = nil
         let peerIds = Array(peers.keys)
         peers.removeAll()
         peersLock.unlock()
@@ -411,9 +457,8 @@ public class VoiceClient {
         audio.clearPeers()
         audio.stopPlayback()
 
-        currentRoom = nil
         setState(.connected)
-        listener?.onRoomLeft(roomId: room ?? "")
+        listener?.onRoomLeft(roomId: room)
     }
 
     /// Enable microphone
@@ -424,7 +469,7 @@ public class VoiceClient {
             return
         }
 
-        audio.startCapture()
+        guard audio.startCapture() else { return } // the engine reported why
         micEnabled = true
         listener?.onMicEnabled()
     }
@@ -458,7 +503,7 @@ public class VoiceClient {
 
     /// Disable speaker
     public func disableSpeaker() {
-        guard !speakerEnabled else { return }
+        guard speakerEnabled else { return }
         speakerEnabled = false
         audio.setSpeakerphoneOn(false)
         listener?.onSpeakerDisabled()
@@ -484,7 +529,7 @@ public class VoiceClient {
 
     /// Dispose and cleanup
     public func dispose() {
-        config.autoReconnect = false
+        stopReconnecting()
         cleanup()
         channel?.dispose()
         audio.dispose()
@@ -492,63 +537,126 @@ public class VoiceClient {
 
     // MARK: - Private Methods
 
-    /// Polls URLSessionWebSocketTask.state until .running, then fires onConnected.
-    /// Falls back to firing onConnected after maxAttempts if state never reaches .running.
-    private func verifyConnection(attempt: Int = 0, maxAttempts: Int) {
-        if webSocket?.state == .running {
-            handleWebSocketConnected()
-        } else if attempt < maxAttempts {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-                self?.verifyConnection(attempt: attempt + 1, maxAttempts: maxAttempts)
-            }
-        } else {
-            // Connection didn't reach .running state — fire connected anyway;
-            // receiveMessage() will surface any connection error via handleDisconnect.
-            handleWebSocketConnected()
-        }
+    private func nextConnectionId() -> Int {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        connectionId += 1
+        return connectionId
     }
 
-    private func handleWebSocketConnected() {
-        setState(.connected)
+    private func isCurrent(_ id: Int) -> Bool {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        return id == connectionId
+    }
+
+    private func handleOpen(_ id: Int) {
+        guard isCurrent(id), state == .connecting else { return }
         reconnectAttempts = 0
+        mayReconnect = true
+        let room = prevRoom
+        let restoreMic = prevMicEnabled
+        prevRoom = nil
+        prevMicEnabled = false
+
+        setState(.connected)
         listener?.onConnected()
 
-        if let prevRoom = prevRoom {
-            let restoreMic = prevMicEnabled
-            self.prevRoom = nil
-            self.prevMicEnabled = false
-
-            joinRoom(prevRoom)
-            if restoreMic {
-                enableMic()
-            }
+        // The app may have joined a room, or disconnected, in onConnected.
+        guard let room = room, isCurrent(id), state == .connected else { return }
+        joinRoom(room)
+        if restoreMic {
+            enableMic()
         }
     }
 
-    private func receiveMessage() {
-        webSocket?.receive { [weak self] result in
-            guard let self = self else { return }
+    /// The socket closed, broke, or never opened. Runs once for each socket.
+    private func handleEnd(_ id: Int, error: Error?, refusal: String?) {
+        guard isCurrent(id) else { return }
+        let wasConnected = isConnected()
+        if wasConnected {
+            prevRoom = currentRoom
+            prevMicEnabled = micEnabled
+        }
+        cleanup()
+        if let error = error { raiseError(error) }
+
+        if let refusal = refusal {
+            // Trying the same key again cannot help.
+            stopReconnecting()
+            setState(.disconnected)
+            if wasConnected { listener?.onDisconnected() }
+            listener?.onAuthFailed(reason: refusal)
+            return
+        }
+
+        if wasConnected {
+            setState(.disconnected)
+            listener?.onDisconnected()
+            // The app may have called connect() or disconnect() in that event.
+            guard state == .disconnected else { return }
+        }
+        guard mayReconnect, config.autoReconnect, reconnectAttempts < config.maxReconnectAttempts else {
+            stopReconnecting()
+            setState(.disconnected)
+            return
+        }
+
+        // A failed attempt lands here again and keeps the room and the mic for the next one.
+        reconnectAttempts += 1
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.state == .reconnecting else { return }
+            self.openSocket()
+        }
+        reconnectWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + config.reconnectDelaySeconds, execute: work)
+        setState(.reconnecting)
+        listener?.onReconnecting(attempt: reconnectAttempts)
+    }
+
+    private func receiveMessage(from socket: URLSessionWebSocketTask, id: Int) {
+        socket.receive { [weak self] result in
+            guard let self = self, self.isCurrent(id) else { return }
 
             switch result {
             case .success(let message):
                 switch message {
                 case .string(let text):
-                    self.handleTextMessage(text)
+                    DispatchQueue.main.async {
+                        if self.isCurrent(id) { self.handleTextMessage(text) }
+                    }
                 case .data(let data):
                     self.handleBinaryMessage(data)
-                default:
+                @unknown default:
                     break
                 }
-                self.receiveMessage()
+                self.receiveMessage(from: socket, id: id)
 
-            case .failure(let error):
-                self.raiseError(error)
-                self.handleDisconnect()
+            case .failure:
+                // SocketEvents reports the end of the task, with the status of a refused upgrade.
+                // A task that is still open (an oversized message) has to be ended here.
+                socket.cancel(with: .protocolError, reason: nil)
             }
         }
     }
 
+    /// The relay refused a join (room full, room limit of the plan). The client is already
+    /// "in" that room locally, so undo it instead of leaving the app in a silent room.
+    private func handleJoinRefused(_ text: String) -> Bool {
+        guard text.contains("\"error\""), let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["type"] as? String == "error", json["request"] as? String == "join" else { return false }
+        let room = json["room"] as? String ?? ""
+        let reason = json["error"] as? String ?? "refused"
+        if room == currentRoom { exitRoom() }
+        raiseError(NSError(domain: "VoiceClient", code: -2, userInfo: [
+            NSLocalizedDescriptionKey: "Could not join room '\(room)': \(reason)"]))
+        return true
+    }
+
     private func handleTextMessage(_ text: String) {
+        if handleJoinRefused(text) { return }
+
         // The v2 channel owns control messages (udp_token, hello_ack, join_ack,
         // pong, error) whenever it is running.
         if let channel = channel, channel.onControlText(text) {
@@ -607,6 +715,7 @@ public class VoiceClient {
 
     private func handlePeerAudio(peerId: String, samples: [Int16]) {
         peersLock.lock()
+        guard currentRoom != nil else { peersLock.unlock(); return } // sent before the relay saw us leave
         if peers[peerId] == nil {
             peers[peerId] = PeerState(peerId: peerId)
             peersLock.unlock()
@@ -695,52 +804,23 @@ public class VoiceClient {
             }
         }
 
-        let message = URLSessionWebSocketTask.Message.data(Data(bytes))
-        webSocket?.send(message) { [weak self] error in
-            if let error = error {
-                self?.raiseError(error)
-            }
-        }
+        sendBinary(Data(bytes))
     }
 
     func sendText(_ text: String) {
-        let message = URLSessionWebSocketTask.Message.string(text)
-        webSocket?.send(message) { [weak self] error in
-            if let error = error {
-                self?.raiseError(error)
-            }
-        }
+        send(.string(text))
     }
 
     func sendBinary(_ data: Data) {
-        let message = URLSessionWebSocketTask.Message.data(data)
-        webSocket?.send(message) { [weak self] error in
-            if let error = error {
-                self?.raiseError(error)
-            }
-        }
+        send(.data(data))
     }
 
-    private func handleDisconnect() {
-        let wasConnected = state >= .connected
-
-        prevRoom = currentRoom
-        prevMicEnabled = micEnabled
-
-        cleanup()
-
-        guard wasConnected else { return }
-
-        setState(.disconnected)
-        listener?.onDisconnected()
-
-        if config.autoReconnect && reconnectAttempts < config.maxReconnectAttempts {
-            reconnectAttempts += 1
-            setState(.reconnecting)
-            listener?.onReconnecting(attempt: reconnectAttempts)
-
-            DispatchQueue.main.asyncAfter(deadline: .now() + config.reconnectDelaySeconds) { [weak self] in
-                self?.connect()
+    private func send(_ message: URLSessionWebSocketTask.Message) {
+        let socket = webSocket
+        socket?.send(message) { [weak self] error in
+            // A send that was cut off by the end of the connection is reported with that end.
+            if let error = error, socket?.state == .running {
+                self?.raiseError(error)
             }
         }
     }
@@ -752,15 +832,13 @@ public class VoiceClient {
         speakingTimer = nil
         stopLatencyProbes()
 
-        reconnectTimer?.invalidate()
-        reconnectTimer = nil
-
         channel?.deactivate()
         channel?.clearPeers()
         audio.clearPeers()
         audio.stopPlayback()
 
         peersLock.lock()
+        currentRoom = nil
         let peerIds = Array(peers.keys)
         peers.removeAll()
         peersLock.unlock()
@@ -769,11 +847,12 @@ public class VoiceClient {
             listener?.onPeerLeft(peerId: peerId)
         }
 
+        _ = nextConnectionId() // whatever the old socket still reports is ignored
         webSocket?.cancel(with: .normalClosure, reason: nil)
         webSocket = nil
+        // The session keeps its delegate alive until it is invalidated.
+        urlSession?.finishTasksAndInvalidate()
         urlSession = nil
-
-        currentRoom = nil
     }
 
     private func stopMic() {
@@ -817,6 +896,40 @@ extension VoiceClient: VoiceChannelV2.Listener {
 
     func onCodecConfigured(_ roomCodec: String) {
         listener?.onCodecChanged(codec: roomCodec)
+    }
+}
+
+/// Turns the URLSession callbacks of one socket into "opened" and "ended, once".
+private final class SocketEvents: NSObject, URLSessionWebSocketDelegate {
+    private let onOpen: () -> Void
+    private let onEnd: (_ error: Error?, _ refusal: String?) -> Void
+    private var ended = false // touched only on the session's serial delegate queue
+
+    init(onOpen: @escaping () -> Void, onEnd: @escaping (Error?, String?) -> Void) {
+        self.onOpen = onOpen
+        self.onEnd = onEnd
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didOpenWithProtocol protocol: String?) {
+        onOpen()
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        let words = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        end(nil, closeCode == .policyViolation ? (words.isEmpty ? "policy violation" : words) : nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+        end(error, status == 401 || status == 403 ? "HTTP \(status)" : nil)
+    }
+
+    private func end(_ error: Error?, _ refusal: String?) {
+        if ended { return }
+        ended = true
+        onEnd(error, refusal)
     }
 }
 

@@ -16,6 +16,9 @@ class UdpDataChannel {
     /// frame is audio: it would play as noise instead of going missing.
     static let maxDatagramBytes = CallumProtocol.maxPacketBytes
     static let keepaliveIntervalSeconds: Double = 10.0
+    static let handshakeResendSeconds: Double = 0.7
+    /// Every ping is answered; this long without any datagram means the path is gone.
+    static let silenceLimitSeconds: Double = 25.0
 
     // Listener callbacks, invoked on the channel's serial queue.
     var onAudio: ((String, Int64, Data) -> Void)?
@@ -32,6 +35,9 @@ class UdpDataChannel {
 
     private var connection: NWConnection?
     private var running = false
+    private var closed = false
+    private var failed = false
+    private var lastReceivedNanos: Int64 = 0
     private var boundFlag = false
     private var acknowledged = false
     private var handshakeWaiter: DispatchSemaphore?
@@ -68,54 +74,50 @@ class UdpDataChannel {
         self.room = room
         self.peer = peer
 
-        let params = NWParameters.udp
-        let endpoint = NWHostEndpoint(hostname: host, port: port)
-        // init(to:using:) is the iOS 13-compatible label for NWConnection's
-        // endpoint initializer (the iOS 14+ name is init(endpoint:using:)).
-        let connection = NWConnection(to: endpoint, using: params)
-        self.connection = connection
-
+        guard let endpointPort = NWEndpoint.Port(rawValue: port), port != 0 else {
+            fail("invalid udp port \(port)")
+            return false
+        }
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: endpointPort, using: .udp)
         let waiter = DispatchSemaphore(value: 0)
         lock.lock()
-        running = true
-        acknowledged = false
-        boundFlag = false
+        self.connection = connection
         handshakeWaiter = waiter
+        running = !closed
+        let mayStart = running
         lock.unlock()
+        guard mayStart else { return false }
 
         connection.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
-            switch state {
-            case .ready:
-                self.sendHandshake(codec: codec, frameMs: frameMs, spatial: spatial,
-                                   bitrateBitsPerSecond: bitrateBitsPerSecond)
-                self.receiveLoop()
-            case .failed(let error):
-                self.fail("udp socket failed: \(error.localizedDescription)")
-            case .cancelled:
-                self.fail("udp connection cancelled")
-            default:
-                break
+            if case .failed(let error) = state {
+                self?.fail("udp socket failed: \(error.localizedDescription)")
             }
         }
         connection.start(queue: queue)
+        receiveLoop()
 
-        let timedOut = waiter.wait(timeout: .now() + .seconds(max(1, timeoutSeconds))) == .timedOut
-        lock.lock()
-        let acked = acknowledged
-        lock.unlock()
+        // A single datagram can be lost, so it is repeated until it is answered.
+        let deadline = Date().addingTimeInterval(Double(max(1, timeoutSeconds)))
+        while isWaitingForAck && Date() < deadline {
+            sendHandshake(codec: codec, frameMs: frameMs, spatial: spatial,
+                          bitrateBitsPerSecond: bitrateBitsPerSecond)
+            let wait = min(UdpDataChannel.handshakeResendSeconds, max(0, deadline.timeIntervalSinceNow))
+            if waiter.wait(timeout: .now() + wait) == .success { break }
+        }
 
-        if timedOut || !acked {
-            if !acked {
-                // Tell the app before the socket goes away: `fail` needs the
-                // running flag to still deliver the callback.
-                fail("udp handshake timed out")
-                close()
-            }
+        guard isBound else {
+            fail("udp handshake timed out")
+            close()
             return false
         }
         startKeepalive()
         return true
+    }
+
+    private var isWaitingForAck: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running && !failed && !acknowledged
     }
 
     /// The v2 handshake authenticates the session and declares the codec the
@@ -139,11 +141,12 @@ class UdpDataChannel {
     }
 
     private func receiveLoop() {
-        connection?.receive(minimumIncompleteLength: 1, maximumLength: UdpDataChannel.maxDatagramBytes) {
-            [weak self] content, _, isComplete, error in
+        // One message is one datagram; for UDP "complete" is not the end of the connection.
+        currentConnection?.receiveMessage { [weak self] content, _, _, error in
             guard let self = self else { return }
             self.lock.lock()
             let alive = self.running
+            if content != nil { self.lastReceivedNanos = UdpDataChannel.nowNanos() }
             self.lock.unlock()
             guard alive else { return }
 
@@ -154,12 +157,14 @@ class UdpDataChannel {
                 self.fail("udp receive failed: \(error.localizedDescription)")
                 return
             }
-            if isComplete {
-                self.fail("udp connection closed by peer")
-                return
-            }
             self.receiveLoop()
         }
+    }
+
+    private var currentConnection: NWConnection? {
+        lock.lock()
+        defer { lock.unlock() }
+        return connection
     }
 
     private func handle(_ packet: CallumPacket) {
@@ -167,7 +172,7 @@ class UdpDataChannel {
         case CallumProtocol.typeAck:
             let (codec, peers) = parseAck(packet.payload)
             lock.lock()
-            let firstAck = !acknowledged
+            let firstAck = !acknowledged && !failed && !closed
             if firstAck {
                 acknowledged = true
                 boundFlag = true
@@ -231,12 +236,16 @@ class UdpDataChannel {
     private func keepaliveTick() {
         lock.lock()
         let alive = running && boundFlag
-        let item = keepaliveItem
+        let silentNanos = UdpDataChannel.nowNanos() - lastReceivedNanos
         lock.unlock()
-        guard alive, let item = item else { return }
+        guard alive else { return }
 
+        if Double(silentNanos) / 1_000_000_000 > UdpDataChannel.silenceLimitSeconds {
+            fail("udp went silent")
+            return
+        }
         sendPing()
-        queue.asyncAfter(deadline: .now() + UdpDataChannel.keepaliveIntervalSeconds, execute: item)
+        startKeepalive()
     }
 
     /// Ask the relay to echo our stamp back; the answer updates `rttNanos`.
@@ -257,7 +266,7 @@ class UdpDataChannel {
 
     func sendSpatial(x: Float, y: Float, z: Float, gain: Float) {
         guard isBound else { return }
-        send(CallumProtocol.encodeSpatial(roomId: room, peerId: peer, json: spatialJson(x, y, z, gain)))
+        send(CallumProtocol.encodeSpatial(roomId: room, peerId: peer, json: UdpDataChannel.spatialJson(x, y, z, gain)))
     }
 
     /// Positions travel as plain JSON numbers; trailing zeros would only waste
@@ -282,39 +291,48 @@ class UdpDataChannel {
     }
 
     private func send(_ datagram: Data) {
-        connection?.send(content: datagram, completion: .contentProcessed { [weak self] error in
+        currentConnection?.send(content: datagram, completion: .contentProcessed { [weak self] error in
             if let error = error {
                 self?.fail("udp send failed: \(error.localizedDescription)")
             }
         })
     }
 
+    /// Take the channel out of service and say why, once. A channel that was closed
+    /// on purpose has not failed.
     private func fail(_ reason: String) {
         lock.lock()
-        let wasRunning = running
         boundFlag = false
+        let report = !failed && !closed
+        failed = true
         let waiter = handshakeWaiter
         lock.unlock()
         waiter?.signal()
-        if wasRunning { onFailed?(reason) }
+        if report { onFailed?(reason) }
     }
 
     func close() {
         lock.lock()
         let wasBound = boundFlag
+        closed = true
         running = false
         boundFlag = false
         let item = keepaliveItem
+        keepaliveItem = nil
         let connection = self.connection
         self.connection = nil
+        let waiter = handshakeWaiter
         lock.unlock()
 
         item?.cancel()
-        if wasBound {
-            connection?.send(content: CallumProtocol.encodeBye(roomId: room, peerId: peer),
-                             completion: .contentProcessed { _ in })
+        waiter?.signal()
+        guard wasBound else {
+            connection?.cancel()
+            return
         }
-        connection?.cancel()
+        // Cancelled only once the farewell is out, or it would be dropped with the socket.
+        connection?.send(content: CallumProtocol.encodeBye(roomId: room, peerId: peer),
+                         completion: .contentProcessed { _ in connection?.cancel() })
     }
 
     /// Monotonic nanoseconds: safe for round-trip math across time-zone, NTP

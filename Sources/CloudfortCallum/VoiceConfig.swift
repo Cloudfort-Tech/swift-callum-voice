@@ -34,8 +34,23 @@ public struct VoiceConfig {
     /// Unique identifier for this peer / user
     public var peerId: String
 
-    /// Use WSS (TLS) instead of WS. Auto-detected when nil.
+    /// Use WSS (TLS) instead of WS. nil means WSS, except for localhost, *.local and
+    /// bare IP addresses.
     public var useTls: Bool?
+
+    /// TLS unless the relay is local or a bare IP address, which cannot have a public
+    /// certificate. The API key travels in the URL, so a named host must not default
+    /// to plain text.
+    static func defaultsToTls(_ server: String) -> Bool {
+        let trimmed = server.trimmingCharacters(in: .whitespaces).lowercased()
+        guard let authority = trimmed.split(separator: "/", omittingEmptySubsequences: false).first,
+              !authority.hasPrefix("["), // IPv6 literal
+              let first = authority.split(separator: ":", omittingEmptySubsequences: false).first else { return false }
+        let host = String(first)
+        if host.isEmpty || host == "localhost" || host.hasSuffix(".local") { return false }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        return !(parts.count == 4 && parts.allSatisfy { UInt8($0) != nil })
+    }
 
     /// Audio sample rate in Hz (default 48000)
     public var sampleRate: Int
